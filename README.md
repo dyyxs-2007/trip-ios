@@ -1,5 +1,11 @@
 # TRIP for iOS
 
+[![iOS Build & Test](https://github.com/dyyxs-2007/trip-ios/actions/workflows/ios-ci.yml/badge.svg)](https://github.com/dyyxs-2007/trip-ios/actions/workflows/ios-ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Platform](https://img.shields.io/badge/iOS-17%2B-lightgrey.svg)](https://developer.apple.com/ios/)
+
+English | [简体中文](./README.zh-CN.md)
+
 A minimalist, native SwiftUI iOS companion client for [itskovacs/trip](https://github.com/itskovacs/trip) — the self-hosted POI Map Tracker and Trip Planner.
 
 > **100% Free · MIT Open Source · Zero Telemetry · Zero Ads · Self-Hosted Only.**
