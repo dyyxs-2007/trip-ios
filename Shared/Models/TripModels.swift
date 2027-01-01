@@ -140,10 +140,66 @@ public struct TripLink: Codable, Hashable, Identifiable, Sendable {
 
     public var displayTitle: String {
         if let title, !title.isEmpty { return title }
+        let lower = url.lowercased()
+        if lower.hasPrefix("mailto:") {
+            return String(url.dropFirst(7))
+        }
+        if lower.hasPrefix("tel:") {
+            return String(url.dropFirst(4))
+        }
+        if lower.hasPrefix("maps://") || lower.contains("maps.apple.com") {
+            return "Apple Maps Route"
+        }
+        if lower.hasPrefix("comgooglemaps://")
+            || lower.contains("maps.google.")
+            || lower.contains("google.com/maps")
+            || lower.contains("maps.app.goo.gl") {
+            return "Google Maps"
+        }
         if let host = URL(string: url)?.host {
             return host.replacingOccurrences(of: "www.", with: "")
         }
         return url
+    }
+
+    public var sfSymbol: String {
+        let lower = url.lowercased()
+        if lower.hasPrefix("tel:") { return "phone.fill" }
+        if lower.hasPrefix("mailto:") { return "envelope.fill" }
+        if lower.hasPrefix("maps://")
+            || lower.hasPrefix("comgooglemaps://")
+            || lower.contains("maps.apple.com")
+            || lower.contains("maps.google.")
+            || lower.contains("google.com/maps")
+            || lower.contains("maps.app.goo.gl")
+            || lower.contains("goo.gl/maps") {
+            return "map.fill"
+        }
+        return "link"
+    }
+}
+
+public enum TripDateFormatting {
+    private static let isoDateParser: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private static let weekdayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "EEE"
+        return f
+    }()
+
+    /// Formats "2026-11-12" into "Thu · 2026-11-12" for quick visual scanning in multi-day itineraries.
+    public static func dayHeaderDate(_ ymd: String?) -> String? {
+        guard let ymd, !ymd.isEmpty else { return nil }
+        guard let date = isoDateParser.date(from: ymd) else { return ymd }
+        let wd = weekdayFormatter.string(from: date)
+        return "\(wd) · \(ymd)"
     }
 }
 
@@ -592,4 +648,19 @@ public struct ChecklistEntryCreateRequest: Codable, Sendable {
 public struct ChecklistEntryUpdateRequest: Codable, Sendable {
     public let text: String?
     public let checked: Bool?
+}
+
+/// Minimal partial update payloads — omit unset fields so upstream FastAPI `exclude_unset=True`
+/// never clobbers linked places, images, or attachments.
+public struct TripNotesUpdateRequest: Codable, Sendable {
+    public let notes: String
+}
+
+public struct TripDayNotesUpdateRequest: Codable, Sendable {
+    public let label: String
+    public let notes: String
+}
+
+public struct TripItemCommentUpdateRequest: Codable, Sendable {
+    public let comment: String
 }

@@ -173,6 +173,10 @@ public actor TripAPIClient {
         try await request("POST", "/api/trips", body: payload)
     }
 
+    public func updateTripNotes(tripId: Int, notes: String) async throws -> TripDetail {
+        try await request("PUT", "/api/trips/\(tripId)", body: TripNotesUpdateRequest(notes: notes))
+    }
+
     public func deleteTrip(id: Int) async throws {
         _ = try await requestData("DELETE", "/api/trips/\(id)")
     }
@@ -185,12 +189,20 @@ public actor TripAPIClient {
         try await request("POST", "/api/trips/\(tripId)/days", body: payload)
     }
 
+    public func updateDayNotes(tripId: Int, dayId: Int, label: String, notes: String) async throws -> TripDay {
+        try await request("PUT", "/api/trips/\(tripId)/days/\(dayId)", body: TripDayNotesUpdateRequest(label: label, notes: notes))
+    }
+
     public func deleteDay(tripId: Int, dayId: Int) async throws {
         _ = try await requestData("DELETE", "/api/trips/\(tripId)/days/\(dayId)")
     }
 
     public func createItem(tripId: Int, dayId: Int, _ payload: TripItemCreateRequest) async throws -> TripItem {
         try await request("POST", "/api/trips/\(tripId)/days/\(dayId)/items", body: payload)
+    }
+
+    public func updateItemComment(tripId: Int, dayId: Int, itemId: Int, comment: String) async throws -> TripItem {
+        try await request("PUT", "/api/trips/\(tripId)/days/\(dayId)/items/\(itemId)", body: TripItemCommentUpdateRequest(comment: comment))
     }
 
     public func deleteItem(tripId: Int, dayId: Int, itemId: Int) async throws {

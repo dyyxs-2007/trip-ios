@@ -26,10 +26,13 @@ struct TripDetailView: View {
     @State private var isDownloadingOffline = false
     @State private var previewFileURL: URL?
     @State private var selectedPlace: PlaceItem?
+    @State private var selectedItem: TripItem?
 
     @State private var showAddDay = false
     @State private var addItemForDay: TripDay?
     @State private var addBookingForDay: TripDay?
+    @State private var editingDayNotes: TripDay?
+    @State private var showEditTripNotes = false
     @State private var statusBanner: String?
 
     private var currency: String {
@@ -72,7 +75,11 @@ struct TripDetailView: View {
                 case .info: summaryView(detail)
                 }
             } else {
-                ContentUnavailableView("Trip Unavailable Offline", systemImage: "wifi.slash", description: Text("Connect once and tap Save Offline to access this trip without internet."))
+                ContentUnavailableView(
+                    "Trip Unavailable Offline",
+                    systemImage: "wifi.slash",
+                    description: Text("Connect once and tap Save Offline to access this trip, links, and attachments without internet.")
+                )
             }
         }
         .navigationTitle(tripSummary.name)
@@ -96,11 +103,22 @@ struct TripDetailView: View {
                     Button("Add Day", systemImage: "calendar.badge.plus") {
                         showAddDay = true
                     }
+                    Button("Edit Trip Notes", systemImage: "note.text") {
+                        showEditTripNotes = true
+                    }
                     Button("Subscribe in Apple Calendar (.ics)", systemImage: "calendar") {
                         Task { await subscribeCalendar() }
                     }
                     Button("Refresh", systemImage: "arrow.clockwise") {
                         Task { await loadTrip() }
+                    }
+                    if lastSyncedOffline != nil {
+                        Divider()
+                        Button("Remove Offline Copy", systemImage: "trash", role: .destructive) {
+                            appState.unpinOfflineTrip(tripId: tripSummary.id)
+                            lastSyncedOffline = nil
+                            showTemporaryBanner("Removed local offline copy")
+                        }
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -119,6 +137,27 @@ struct TripDetailView: View {
         .sheet(item: $selectedPlace) { place in
             PlaceDetailSheet(place: place)
         }
+        .sheet(item: $selectedItem) { item in
+            TripItemDetailSheet(
+                tripId: tripSummary.id,
+                item: item,
+                currency: currency,
+                baseURL: appState.baseURL,
+                onTapPlace: { place in
+                    selectedItem = nil
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(250))
+                        selectedPlace = place
+                    }
+                },
+                onOpenAttachment: { att in
+                    Task { await openAttachment(tripId: tripSummary.id, att: att) }
+                },
+                onSaveComment: { newComment in
+                    await saveItemComment(dayId: item.dayId, itemId: item.id, comment: newComment)
+                }
+            )
+        }
         .sheet(isPresented: $showAddDay) {
             AddDaySheet(tripId: tripSummary.id) {
                 Task { await loadTrip() }
@@ -134,74 +173,186 @@ struct TripDetailView: View {
                 Task { await loadTrip() }
             }
         }
+        .sheet(item: $editingDayNotes) { day in
+            QuickNoteEditorSheet(
+                title: "Notes · \(day.label)",
+                initialText: day.notes ?? ""
+            ) { newNotes in
+                await saveDayNotes(day: day, notes: newNotes)
+            }
+        }
+        .sheet(isPresented: $showEditTripNotes) {
+            QuickNoteEditorSheet(
+                title: "Trip Notes",
+                initialText: detail?.notes ?? ""
+            ) { newNotes in
+                await saveTripNotes(notes: newNotes)
+            }
+        }
         .sheet(item: $previewFileURL) { url in
             QuickLookPreview(url: url)
                 .ignoresSafeArea()
         }
     }
 
-    // MARK: - 1. Itinerary Timeline (Honors sc_trip.jpg clean card rhythm)
+    // MARK: - 1. Itinerary Timeline (Jump-to-Day Bar + Weekday Headers + Inline Links & Attachments)
 
     private func itineraryView(_ trip: TripDetail) -> some View {
-        List {
-            if trip.days.isEmpty {
-                ContentUnavailableView(
-                    "No Days Planned",
-                    systemImage: "calendar.badge.plus",
-                    description: Text("Add days to start building your itinerary.")
-                )
-            } else {
-                ForEach(trip.days) { day in
-                    let dayTotal = day.items.compactMap(\.price).reduce(0, +)
-                    Section {
-                        if let notes = day.notes, !notes.isEmpty {
-                            Text(notes)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        ForEach(day.items) { item in
-                            TripItemRow(item: item, currency: currency) {
-                                if let p = item.place { selectedPlace = p }
-                            }
-                        }
-
-                        Button {
-                            addItemForDay = day
-                        } label: {
-                            Label("Add Item", systemImage: "plus.circle")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                    } header: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(day.label)
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(.primary)
-                                    .textCase(nil)
-                                if let dt = day.dt, !dt.isEmpty {
-                                    Text(dt)
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                if trip.days.count >= 2 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Array(trip.days.enumerated()), id: \.element.id) { idx, day in
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.25)) {
+                                        proxy.scrollTo(day.id, anchor: .top)
+                                    }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Text("D\(idx + 1)")
+                                            .font(.caption2.weight(.bold).monospacedDigit())
+                                            .foregroundStyle(Color.accentColor)
+                                        Text(shortDayChipTitle(day.label))
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                                    .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 1))
                                 }
+                                .buttonStyle(.plain)
                             }
-                            Spacer()
-                            if dayTotal > 0 {
-                                Text(String(format: "%.0f %@", dayTotal, currency))
-                                    .font(.caption.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                    }
+                    .background(Color(.systemGroupedBackground))
+                }
+
+                List {
+                    if trip.days.isEmpty {
+                        ContentUnavailableView(
+                            "No Days Planned",
+                            systemImage: "calendar.badge.plus",
+                            description: Text("Add days to start building your itinerary.")
+                        )
+                    } else {
+                        ForEach(trip.days) { day in
+                            let dayTotal = day.items.compactMap(\.price).reduce(0, +)
+                            Section {
+                                if let notes = day.notes, !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Button {
+                                        editingDayNotes = day
+                                    } label: {
+                                        HStack(alignment: .top, spacing: 8) {
+                                            Image(systemName: "note.text")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .padding(.top, 2)
+                                            Text(notes)
+                                                .font(.footnote)
+                                                .foregroundStyle(.secondary)
+                                                .multilineTextAlignment(.leading)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                            Image(systemName: "pencil")
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                ForEach(day.items) { item in
+                                    TripItemRow(
+                                        item: item,
+                                        currency: currency,
+                                        tripId: trip.id,
+                                        onTapRow: { selectedItem = item },
+                                        onTapPlace: {
+                                            if let p = item.place { selectedPlace = p }
+                                        },
+                                        onOpenLink: { raw in
+                                            if let url = URL(string: raw) { openURL(url) }
+                                        },
+                                        onOpenAttachment: { att in
+                                            Task { await openAttachment(tripId: trip.id, att: att) }
+                                        }
+                                    )
+                                }
+
+                                HStack(spacing: 16) {
+                                    Button {
+                                        addItemForDay = day
+                                    } label: {
+                                        Label("Add Item", systemImage: "plus.circle")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Spacer()
+
+                                    Button {
+                                        editingDayNotes = day
+                                    } label: {
+                                        Label(day.notes?.isEmpty == false ? "Edit Note" : "Day Note", systemImage: "square.and.pencil")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            } header: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(day.label)
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(.primary)
+                                            .textCase(nil)
+                                        if let formatted = TripDateFormatting.dayHeaderDate(day.dt) {
+                                            Text(formatted)
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                                .textCase(nil)
+                                        }
+                                    }
+                                    Spacer()
+                                    if dayTotal > 0 {
+                                        Text(String(format: "%.0f %@", dayTotal, currency))
+                                            .font(.caption.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Color(.tertiarySystemFill), in: Capsule())
+                                    }
+                                }
+                                .id(day.id)
                             }
                         }
                     }
                 }
+                .listStyle(.insetGrouped)
+                .refreshable { await loadTrip() }
             }
         }
-        .listStyle(.insetGrouped)
-        .refreshable { await loadTrip() }
+    }
+
+    private func shortDayChipTitle(_ label: String) -> String {
+        let base: String
+        if let range = label.range(of: "·") ?? label.range(of: "-") {
+            let suffix = label[range.upperBound...].trimmingCharacters(in: .whitespaces)
+            base = suffix.isEmpty ? label : suffix
+        } else {
+            base = label
+        }
+        // Keep clean first word/phrase instead of slicing mid-word
+        if let first = base.split(whereSeparator: { $0 == "&" || $0 == "," || $0 == "/" }).first {
+            let trimmed = first.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return base
     }
 
     // MARK: - 2. Trip Map (Linked Places + Itinerary Route)
@@ -253,6 +404,7 @@ struct TripDetailView: View {
                                 Text(day.label)
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
                             if let ref = booking.reference, !ref.isEmpty {
                                 HStack {
@@ -272,6 +424,26 @@ struct TripDetailView: View {
                                 Text(notes)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                            }
+                            if !booking.attachments.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(booking.attachments) { att in
+                                            Button {
+                                                Task { await openAttachment(tripId: trip.id, att: att) }
+                                            } label: {
+                                                Label(att.filename, systemImage: "doc.richtext")
+                                                    .font(.caption2.weight(.medium))
+                                                    .lineLimit(1)
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 4)
+                                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                                    .foregroundStyle(Color.accentColor)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
                             }
                         }
                         .padding(.vertical, 3)
@@ -334,7 +506,7 @@ struct TripDetailView: View {
         .listStyle(.insetGrouped)
     }
 
-    // MARK: - 4. Packing Lists & Checklists (With Haptics)
+    // MARK: - 4. Packing Lists & Checklists (Offline-Queued Haptics)
 
     private func listsView(_ trip: TripDetail) -> some View {
         List {
@@ -431,7 +603,7 @@ struct TripDetailView: View {
         .listStyle(.insetGrouped)
     }
 
-    // MARK: - 5. Summary, Notes & Expense Balance
+    // MARK: - 5. Summary, Editable Notes & Expense Balance
 
     private func summaryView(_ trip: TripDetail) -> some View {
         List {
@@ -441,6 +613,9 @@ struct TripDetailView: View {
                 }
                 LabeledContent("Linked Places") {
                     Text("\(trip.places.count)").monospacedDigit()
+                }
+                LabeledContent("Attachments") {
+                    Text("\(trip.attachments.count)").monospacedDigit()
                 }
                 LabeledContent("Estimated Total") {
                     Text(String(format: "%.0f %@", trip.totalEstimatedCost, currency))
@@ -477,19 +652,31 @@ struct TripDetailView: View {
                 }
             }
 
-            if let notes = trip.notes, !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Section("Trip Notes") {
+            Section {
+                if let notes = trip.notes, !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(notes).font(.body)
+                } else {
+                    Text("No trip notes yet.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
+                Button {
+                    showEditTripNotes = true
+                } label: {
+                    Label("Edit Trip Notes (Works Offline)", systemImage: "square.and.pencil")
+                        .font(.subheadline.weight(.medium))
+                }
+            } header: {
+                Text("Trip Notes")
             }
         }
         .listStyle(.insetGrouped)
     }
 
-    // MARK: - Data Loading & Actions
+    // MARK: - Data Loading & Offline-Safe Mutations
 
     private func loadTrip() async {
-        // Immediately hydrate from offline cache if present
+        // Immediately hydrate from offline cache so flaky networks NEVER blank the screen
         if let cached = OfflineStore.shared.loadTripBundle(tripId: tripSummary.id) {
             detail = cached.detail
             packingLists = cached.packingLists
@@ -500,28 +687,32 @@ struct TripDetailView: View {
 
         isLoading = true
         defer { isLoading = false }
+
+        // Flush any queued edits before fetching fresh server state
+        await appState.flushPendingMutations()
+
         do {
-            async let dTask = appState.api.getTrip(id: tripSummary.id)
-            async let pTask = appState.api.getPackingLists(tripId: tripSummary.id)
-            async let cTask = appState.api.getChecklists(tripId: tripSummary.id)
-            async let bTask = appState.api.getTripBalance(tripId: tripSummary.id)
-
-            let d = try await dTask
-            let p = (try? await pTask) ?? []
-            let c = (try? await cTask) ?? []
-            let b = (try? await bTask) ?? [:]
-
-            detail = d
-            packingLists = p
-            checklists = c
-            balance = b
-
             if lastSyncedOffline != nil {
-                OfflineStore.shared.saveTripBundle(.init(detail: d, packingLists: p, checklists: c, balance: b, syncedAt: Date()))
-                lastSyncedOffline = Date()
+                // Keep pinned offline bundle completely up to date (including newly added attachments & images)
+                let bundle = try await appState.downloadTripForOffline(tripId: tripSummary.id)
+                detail = bundle.detail
+                packingLists = bundle.packingLists
+                checklists = bundle.checklists
+                balance = bundle.balance
+                lastSyncedOffline = bundle.syncedAt
+            } else {
+                async let dTask = appState.api.getTrip(id: tripSummary.id)
+                async let pTask = appState.api.getPackingLists(tripId: tripSummary.id)
+                async let cTask = appState.api.getChecklists(tripId: tripSummary.id)
+                async let bTask = appState.api.getTripBalance(tripId: tripSummary.id)
+
+                detail = try await dTask
+                packingLists = (try? await pTask) ?? []
+                checklists = (try? await cTask) ?? []
+                balance = (try? await bTask) ?? [:]
             }
         } catch {
-            // Keep cached bundle if offline
+            // Never wipe hydrated offline cache on transient network errors
         }
     }
 
@@ -540,6 +731,79 @@ struct TripDetailView: View {
         } catch {
             showTemporaryBanner("Offline download failed: \(error.localizedDescription)")
         }
+    }
+
+    private func saveTripNotes(notes: String) async {
+        let synced = await appState.performOrQueue(.tripNotes(tripId: tripSummary.id, notes: notes))
+        if let cur = detail {
+            detail = TripDetail(
+                id: cur.id, name: cur.name, archived: cur.archived,
+                currency: cur.currency, notes: notes, archivalReview: cur.archivalReview,
+                image: cur.image, imageId: cur.imageId, days: cur.days,
+                places: cur.places, collaborators: cur.collaborators,
+                shared: cur.shared, attachments: cur.attachments
+            )
+            persistLocalIfPinned()
+        }
+        showTemporaryBanner(synced ? "Trip notes saved" : "Saved offline · will sync when online")
+    }
+
+    private func saveDayNotes(day: TripDay, notes: String) async {
+        let synced = await appState.performOrQueue(.dayNotes(tripId: tripSummary.id, dayId: day.id, label: day.label, notes: notes))
+        if let cur = detail {
+            let updatedDays = cur.days.map { d in
+                d.id == day.id ? TripDay(id: d.id, label: d.label, dt: d.dt, notes: notes, items: d.items, bookings: d.bookings) : d
+            }
+            detail = TripDetail(
+                id: cur.id, name: cur.name, archived: cur.archived,
+                currency: cur.currency, notes: cur.notes, archivalReview: cur.archivalReview,
+                image: cur.image, imageId: cur.imageId, days: updatedDays,
+                places: cur.places, collaborators: cur.collaborators,
+                shared: cur.shared, attachments: cur.attachments
+            )
+            persistLocalIfPinned()
+        }
+        showTemporaryBanner(synced ? "Day notes saved" : "Saved offline · will sync when online")
+    }
+
+    private func saveItemComment(dayId: Int, itemId: Int, comment: String) async {
+        let synced = await appState.performOrQueue(.itemComment(tripId: tripSummary.id, dayId: dayId, itemId: itemId, comment: comment))
+        if let cur = detail {
+            let updatedDays = cur.days.map { day -> TripDay in
+                guard day.id == dayId else { return day }
+                let updatedItems = day.items.map { item -> TripItem in
+                    guard item.id == itemId else { return item }
+                    return TripItem(
+                        id: item.id, time: item.time, text: item.text, comment: comment,
+                        lat: item.lat, lng: item.lng, price: item.price, dayId: item.dayId,
+                        status: item.status, place: item.place, image: item.image,
+                        imageId: item.imageId, images: item.images, gpx: item.gpx,
+                        paidBy: item.paidBy, links: item.links, attachments: item.attachments
+                    )
+                }
+                return TripDay(id: day.id, label: day.label, dt: day.dt, notes: day.notes, items: updatedItems, bookings: day.bookings)
+            }
+            detail = TripDetail(
+                id: cur.id, name: cur.name, archived: cur.archived,
+                currency: cur.currency, notes: cur.notes, archivalReview: cur.archivalReview,
+                image: cur.image, imageId: cur.imageId, days: updatedDays,
+                places: cur.places, collaborators: cur.collaborators,
+                shared: cur.shared, attachments: cur.attachments
+            )
+            persistLocalIfPinned()
+        }
+        showTemporaryBanner(synced ? "Note updated" : "Saved offline · will sync when online")
+    }
+
+    private func persistLocalIfPinned() {
+        guard lastSyncedOffline != nil, let detail else { return }
+        OfflineStore.shared.saveTripBundle(.init(
+            detail: detail,
+            packingLists: packingLists,
+            checklists: checklists,
+            balance: balance,
+            syncedAt: lastSyncedOffline ?? Date()
+        ))
     }
 
     private func openAttachment(tripId: Int, att: TripAttachment) async {
@@ -561,17 +825,18 @@ struct TripDetailView: View {
     private func togglePackingEntry(tripId: Int, listId: Int, entry: PackingListEntry) async {
         let nextPacked = !(entry.packed ?? false)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        // Optimistic update
         if let lIdx = packingLists.firstIndex(where: { $0.id == listId }),
            let iIdx = packingLists[lIdx].items.firstIndex(where: { $0.id == entry.id }) {
             packingLists[lIdx].items[iIdx].packed = nextPacked
         }
-        _ = try? await appState.api.updatePackingEntry(
-            tripId: tripId,
-            listId: listId,
-            itemId: entry.id,
-            PackingListEntryUpdateRequest(text: entry.text, qt: entry.qt, category: entry.category, packed: nextPacked)
-        )
+        let synced = await appState.performOrQueue(.packingToggle(
+            tripId: tripId, listId: listId, itemId: entry.id,
+            text: entry.text, qt: entry.qt, category: entry.category, packed: nextPacked
+        ))
+        persistLocalIfPinned()
+        if !synced {
+            showTemporaryBanner("Saved offline · will sync when online")
+        }
     }
 
     private func toggleChecklistEntry(tripId: Int, listId: Int, entry: ChecklistEntry) async {
@@ -581,12 +846,14 @@ struct TripDetailView: View {
            let iIdx = checklists[lIdx].items.firstIndex(where: { $0.id == entry.id }) {
             checklists[lIdx].items[iIdx].checked = nextChecked
         }
-        _ = try? await appState.api.updateChecklistEntry(
-            tripId: tripId,
-            listId: listId,
-            itemId: entry.id,
-            ChecklistEntryUpdateRequest(text: entry.text, checked: nextChecked)
-        )
+        let synced = await appState.performOrQueue(.checklistToggle(
+            tripId: tripId, listId: listId, itemId: entry.id,
+            text: entry.text, checked: nextChecked
+        ))
+        persistLocalIfPinned()
+        if !synced {
+            showTemporaryBanner("Saved offline · will sync when online")
+        }
     }
 
     private func createDefaultPackingList(tripId: Int) async {
@@ -625,67 +892,119 @@ struct TripDetailView: View {
     }
 }
 
+// MARK: - Rich Itinerary Row (Inline Links, Attachments & Multi-Line Comments)
+
 private struct TripItemRow: View {
     let item: TripItem
     let currency: String
+    let tripId: Int
+    let onTapRow: () -> Void
     let onTapPlace: () -> Void
+    let onOpenLink: (String) -> Void
+    let onOpenAttachment: (TripAttachment) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                if let time = item.time, !time.isEmpty {
-                    Text(time)
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        VStack(alignment: .leading, spacing: 7) {
+            Button(action: onTapRow) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    if let time = item.time, !time.isEmpty {
+                        Text(time)
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+
+                    Text(item.text)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+
+                    Spacer(minLength: 6)
+
+                    if let status = item.status {
+                        Text(status.label)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(statusColor(status).opacity(0.14), in: Capsule())
+                            .foregroundStyle(statusColor(status))
+                    }
+
+                    if let price = item.price, price > 0 {
+                        Text(String(format: "%.0f %@", price, currency))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
+            }
+            .buttonStyle(.plain)
 
-                Text(item.text)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
+            // Linked Place pill + inline route/tel/mailto links + inline attachment pills
+            let hasPills = item.place != nil || !(item.links ?? []).isEmpty || !item.attachments.isEmpty
+            if hasPills {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if let place = item.place {
+                            let col = Color(hex: place.category.color)
+                            Button(action: onTapPlace) {
+                                HStack(spacing: 5) {
+                                    Circle().fill(col).frame(width: 7, height: 7)
+                                    Text(place.name).font(.caption.weight(.semibold))
+                                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
+                                }
+                                .foregroundStyle(col)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(col.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
 
-                Spacer(minLength: 6)
+                        ForEach(item.links ?? []) { link in
+                            Button {
+                                onOpenLink(link.url)
+                            } label: {
+                                Label(link.displayTitle, systemImage: link.sfSymbol)
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.blue.opacity(0.11), in: Capsule())
+                                    .foregroundStyle(.blue)
+                            }
+                            .buttonStyle(.plain)
+                        }
 
-                if let status = item.status {
-                    Text(status.label)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(statusColor(status).opacity(0.14), in: Capsule())
-                        .foregroundStyle(statusColor(status))
-                }
-
-                if let price = item.price, price > 0 {
-                    Text(String(format: "%.0f %@", price, currency))
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        ForEach(item.attachments) { att in
+                            Button {
+                                onOpenAttachment(att)
+                            } label: {
+                                Label(att.filename, systemImage: "paperclip")
+                                    .font(.caption2.weight(.medium))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                                    .foregroundStyle(.primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
             }
 
-            if let place = item.place {
-                let col = Color(hex: place.category.color)
-                Button(action: onTapPlace) {
-                    HStack(spacing: 6) {
-                        Circle().fill(col).frame(width: 7, height: 7)
-                        Text(place.name)
-                            .font(.caption.weight(.semibold))
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .bold))
-                    }
-                    .foregroundStyle(col)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(col.opacity(0.12), in: Capsule())
+            if let comment = item.comment, !comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button(action: onTapRow) {
+                    Text(comment)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.plain)
-            }
-
-            if let comment = item.comment, !comment.isEmpty {
-                Text(comment)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
         .padding(.vertical, 3)
@@ -698,6 +1017,275 @@ private struct TripItemRow: View {
         case .constraint: return .orange
         case .optional: return .secondary
         }
+    }
+}
+
+// MARK: - Item Detail Sheet (Full Multi-line Notes, Quick Offline Note Edit, Links, Photos & Attachments)
+
+private struct TripItemDetailSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+
+    let tripId: Int
+    let item: TripItem
+    let currency: String
+    let baseURL: URL?
+    let onTapPlace: (PlaceItem) -> Void
+    let onOpenAttachment: (TripAttachment) -> Void
+    let onSaveComment: (String) async -> Void
+
+    @State private var commentDraft: String
+    @State private var isEditingNote = false
+    @State private var isSaving = false
+
+    init(
+        tripId: Int,
+        item: TripItem,
+        currency: String,
+        baseURL: URL?,
+        onTapPlace: @escaping (PlaceItem) -> Void,
+        onOpenAttachment: @escaping (TripAttachment) -> Void,
+        onSaveComment: @escaping (String) async -> Void
+    ) {
+        self.tripId = tripId
+        self.item = item
+        self.currency = currency
+        self.baseURL = baseURL
+        self.onTapPlace = onTapPlace
+        self.onOpenAttachment = onOpenAttachment
+        self.onSaveComment = onSaveComment
+        _commentDraft = State(initialValue: item.comment ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            if let time = item.time, !time.isEmpty {
+                                Label(time, systemImage: "clock")
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let status = item.status {
+                                Text(status.label)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            if let price = item.price, price > 0 {
+                                Text(String(format: "%.0f %@", price, currency))
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Text(item.text)
+                            .font(.title3.bold())
+                    }
+                    .padding(.vertical, 4)
+
+                    if let place = item.place {
+                        Button {
+                            onTapPlace(place)
+                        } label: {
+                            HStack {
+                                Circle().fill(Color(hex: place.category.color)).frame(width: 10, height: 10)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(place.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                                    Text(place.place).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+                }
+
+                // Quick on-the-go note editing (works offline!)
+                Section {
+                    if isEditingNote {
+                        TextEditor(text: $commentDraft)
+                            .frame(minHeight: 110)
+                        HStack {
+                            Button("Cancel") {
+                                commentDraft = item.comment ?? ""
+                                isEditingNote = false
+                            }
+                            .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(isSaving ? "Saving…" : "Save Note") {
+                                Task {
+                                    isSaving = true
+                                    await onSaveComment(commentDraft)
+                                    isSaving = false
+                                    isEditingNote = false
+                                }
+                            }
+                            .fontWeight(.semibold)
+                            .disabled(isSaving)
+                        }
+                    } else {
+                        if commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("No note yet.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(commentDraft)
+                                .font(.body)
+                                .textSelection(.enabled)
+                        }
+                        Button {
+                            isEditingNote = true
+                        } label: {
+                            Label(commentDraft.isEmpty ? "Add Quick Note" : "Edit Note (Works Offline)", systemImage: "square.and.pencil")
+                                .font(.subheadline.weight(.medium))
+                        }
+                    }
+                } header: {
+                    Text("Notes")
+                }
+
+                if let links = item.links, !links.isEmpty {
+                    Section("Links & Routes") {
+                        ForEach(links) { link in
+                            if let url = URL(string: link.url) {
+                                Button {
+                                    openURL(url)
+                                } label: {
+                                    HStack {
+                                        Image(systemName: link.sfSymbol)
+                                            .foregroundStyle(Color.accentColor)
+                                            .frame(width: 22)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(link.displayTitle)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                            Text(link.url)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.caption)
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                let gallery = item.images ?? []
+                if !gallery.isEmpty {
+                    Section("Photos") {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                ForEach(gallery) { img in
+                                    CachedAsyncImage(remotePath: img.url, baseURL: baseURL) {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(Color(.secondarySystemGroupedBackground))
+                                    }
+                                    .frame(width: 160, height: 110)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+
+                if !item.attachments.isEmpty {
+                    Section("Attachments (QuickLook Offline)") {
+                        ForEach(item.attachments) { att in
+                            Button {
+                                onOpenAttachment(att)
+                            } label: {
+                                HStack {
+                                    Image(systemName: "doc.richtext.fill")
+                                        .foregroundStyle(Color.accentColor)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(att.filename).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+                                        Text(att.formattedSize).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if OfflineStore.shared.hasLocalAttachment(tripId: tripId, attachment: att) {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Itinerary Item")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - Quick Note Editor Sheet (Trip Notes & Day Notes)
+
+private struct QuickNoteEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let title: String
+    @State private var text: String
+    let onSave: (String) async -> Void
+    @State private var isSaving = false
+
+    init(title: String, initialText: String, onSave: @escaping (String) async -> Void) {
+        self.title = title
+        _text = State(initialValue: initialText)
+        self.onSave = onSave
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 10) {
+                TextEditor(text: $text)
+                    .padding(10)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 1))
+                Label("Saves immediately when online, or queues locally in Airplane Mode and syncs automatically once back online.", systemImage: "airplane")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(16)
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isSaving ? "Saving…" : "Save") {
+                        Task {
+                            isSaving = true
+                            await onSave(text)
+                            isSaving = false
+                            dismiss()
+                        }
+                    }
+                    .disabled(isSaving)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 

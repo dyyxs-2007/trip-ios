@@ -53,10 +53,26 @@ struct SettingsView: View {
                         Text("\(appState.places.count)")
                             .monospacedDigit()
                     }
+                    LabeledContent("Pending Offline Edits") {
+                        Text("\(appState.pendingMutationCount)")
+                            .monospacedDigit()
+                            .foregroundStyle(appState.pendingMutationCount > 0 ? .orange : .secondary)
+                    }
                     LabeledContent("Disk Usage") {
                         Text(ByteCountFormatter.string(fromByteCount: appState.offlineCacheBytes, countStyle: .file))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
+                    }
+                    if !appState.cachedTripIDs.isEmpty {
+                        Button {
+                            Task { await appState.syncAllOfflineTrips() }
+                        } label: {
+                            HStack {
+                                Label("Refresh All Offline Trips", systemImage: "arrow.clockwise.icloud")
+                                Spacer()
+                                if appState.isSyncingOfflineTrips { ProgressView() }
+                            }
+                        }
                     }
                     Button("Clear Offline Cache", role: .destructive) {
                         showClearCacheConfirm = true

@@ -2,19 +2,27 @@ import XCTest
 @testable import TRIP
 
 final class TripModelsTests: XCTestCase {
-    func testTripLinkDecodesStringAndObjectUnion() throws {
+    func testTripLinkDecodesStringAndObjectUnionAndDetectsSchemes() throws {
         let json = """
         [
             "https://example.com/menu",
-            {"url": "https://kyoto.travel", "title": "Official Kyoto Guide"}
+            {"url": "https://kyoto.travel", "title": "Official Kyoto Guide"},
+            "maps://?daddr=34.9671,135.7727&dirflg=r",
+            "tel:+81-75-641-7331",
+            "mailto:concierge@hotelkanra.jp"
         ]
         """.data(using: .utf8)!
         let links = try JSONDecoder().decode([TripLink].self, from: json)
-        XCTAssertEqual(links.count, 2)
+        XCTAssertEqual(links.count, 5)
         XCTAssertEqual(links[0].url, "https://example.com/menu")
-        XCTAssertNil(links[0].title)
-        XCTAssertEqual(links[1].url, "https://kyoto.travel")
+        XCTAssertEqual(links[0].sfSymbol, "link")
         XCTAssertEqual(links[1].displayTitle, "Official Kyoto Guide")
+        XCTAssertEqual(links[2].sfSymbol, "map.fill")
+        XCTAssertEqual(links[2].displayTitle, "Apple Maps Route")
+        XCTAssertEqual(links[3].sfSymbol, "phone.fill")
+        XCTAssertEqual(links[3].displayTitle, "+81-75-641-7331")
+        XCTAssertEqual(links[4].sfSymbol, "envelope.fill")
+        XCTAssertEqual(links[4].displayTitle, "concierge@hotelkanra.jp")
     }
 
     func testPlaceReadDecodesUpstreamV150Payload() throws {
@@ -53,6 +61,30 @@ final class TripModelsTests: XCTestCase {
         XCTAssertEqual(place.category.color, "#6366F1")
         XCTAssertEqual(place.links?.count, 2)
         XCTAssertEqual(place.tripCount, 2)
+    }
+
+    func testDayHeaderFormattingIncludesWeekday() {
+        XCTAssertEqual(TripDateFormatting.dayHeaderDate("2026-11-12"), "Thu · 2026-11-12")
+        XCTAssertNil(TripDateFormatting.dayHeaderDate(nil))
+        XCTAssertEqual(TripDateFormatting.dayHeaderDate("custom-date"), "custom-date")
+    }
+
+    func testOfflineStoreMutationQueueCoalescesDuplicates() {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("trip_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = OfflineStore(customRootURL: tmpDir)
+
+        store.enqueueMutation(PendingMutation(kind: .itemComment(tripId: 1, dayId: 2, itemId: 3, comment: "First draft")))
+        store.enqueueMutation(PendingMutation(kind: .itemComment(tripId: 1, dayId: 2, itemId: 3, comment: "Final note on train")))
+        store.enqueueMutation(PendingMutation(kind: .tripNotes(tripId: 1, notes: "Updated trip memo")))
+
+        let queued = store.loadPendingMutations()
+        XCTAssertEqual(queued.count, 2)
+        if case .itemComment(_, _, _, let comment) = queued.first(where: { $0.dedupKey == "item_comment_1_2_3" })?.kind {
+            XCTAssertEqual(comment, "Final note on train")
+        } else {
+            XCTFail("Expected coalesced itemComment mutation")
+        }
     }
 
     func testServerURLNormalization() {

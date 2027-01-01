@@ -5,6 +5,7 @@ struct TripsListView: View {
     @State private var showArchived = false
     @State private var showCreateTrip = false
     @State private var autoOpenTripId: Int? = nil
+    @State private var busyTripId: Int? = nil
 
     private var activeTrips: [TripSummary] {
         appState.trips.filter { $0.archived != true }
@@ -17,11 +18,25 @@ struct TripsListView: View {
     var body: some View {
         NavigationStack {
             List {
-                if appState.isOffline {
+                if appState.isOffline || appState.pendingMutationCount > 0 {
                     Section {
-                        Label("Offline Mode — showing cached trips. Trips marked Offline Ready include attachments & checklists.", systemImage: "airplane")
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
+                        if appState.isOffline {
+                            Label("Offline Mode — showing cached trips. Trips marked Offline Ready keep itineraries, links & attachments intact.", systemImage: "airplane")
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                        }
+                        if appState.pendingMutationCount > 0 {
+                            HStack {
+                                Label("\(appState.pendingMutationCount) offline edit\(appState.pendingMutationCount == 1 ? "" : "s") waiting to sync", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(.indigo)
+                                Spacer()
+                                Button("Sync") {
+                                    Task { await appState.syncAll(refreshPinnedOfflineTrips: true) }
+                                }
+                                .font(.caption.weight(.semibold))
+                            }
+                        }
                     }
                 }
 
@@ -32,15 +47,24 @@ struct TripsListView: View {
                         description: Text("Create a trip to organize your days, bookings, and saved POIs.")
                     )
                 } else {
-                    Section("Upcoming & Active") {
+                    Section {
                         ForEach(activeTrips) { trip in
-                            NavigationLink(value: trip) {
-                                TripRowCard(
-                                    trip: trip,
-                                    baseURL: appState.baseURL,
-                                    isCachedOffline: appState.cachedTripIDs.contains(trip.id)
-                                )
+                            tripNavigationRow(trip)
+                        }
+                    } header: {
+                        HStack {
+                            Text("Upcoming & Active")
+                            Spacer()
+                            if !appState.cachedTripIDs.isEmpty {
+                                Text("\(appState.cachedTripIDs.count) offline")
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.green)
+                                    .textCase(nil)
                             }
+                        }
+                    } footer: {
+                        if !activeTrips.isEmpty {
+                            Text("Swipe a trip to pin or unpin offline storage (includes attachments & photos).")
                         }
                     }
                 }
@@ -49,13 +73,7 @@ struct TripsListView: View {
                     Section {
                         DisclosureGroup("Archived (\(archivedTrips.count))", isExpanded: $showArchived) {
                             ForEach(archivedTrips) { trip in
-                                NavigationLink(value: trip) {
-                                    TripRowCard(
-                                        trip: trip,
-                                        baseURL: appState.baseURL,
-                                        isCachedOffline: appState.cachedTripIDs.contains(trip.id)
-                                    )
-                                }
+                                tripNavigationRow(trip)
                             }
                         }
                     }
@@ -72,6 +90,20 @@ struct TripsListView: View {
                 }
             }
             .toolbar {
+                if !appState.cachedTripIDs.isEmpty {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            Task { await appState.syncAllOfflineTrips() }
+                        } label: {
+                            if appState.isSyncingOfflineTrips {
+                                ProgressView()
+                            } else {
+                                Label("Sync Offline", systemImage: "arrow.clockwise.icloud")
+                            }
+                        }
+                        .accessibilityLabel("Refresh all offline trips")
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showCreateTrip = true
@@ -82,7 +114,7 @@ struct TripsListView: View {
                 }
             }
             .refreshable {
-                await appState.syncAll()
+                await appState.syncAll(refreshPinnedOfflineTrips: true)
             }
             .sheet(isPresented: $showCreateTrip) {
                 CreateTripSheet()
@@ -92,6 +124,38 @@ struct TripsListView: View {
             }
             .onChange(of: appState.trips) { _, newTrips in
                 checkAutoOpen(newTrips)
+            }
+        }
+    }
+
+    private func tripNavigationRow(_ trip: TripSummary) -> some View {
+        let isCached = appState.cachedTripIDs.contains(trip.id)
+        return NavigationLink(value: trip) {
+            TripRowCard(
+                trip: trip,
+                baseURL: appState.baseURL,
+                isCachedOffline: isCached,
+                isBusy: busyTripId == trip.id
+            )
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            if isCached {
+                Button(role: .destructive) {
+                    appState.unpinOfflineTrip(tripId: trip.id)
+                } label: {
+                    Label("Remove Offline", systemImage: "trash")
+                }
+            } else {
+                Button {
+                    Task {
+                        busyTripId = trip.id
+                        _ = try? await appState.downloadTripForOffline(tripId: trip.id)
+                        busyTripId = nil
+                    }
+                } label: {
+                    Label("Save Offline", systemImage: "arrow.down.circle")
+                }
+                .tint(.green)
             }
         }
     }
@@ -112,6 +176,7 @@ private struct TripRowCard: View {
     let trip: TripSummary
     let baseURL: URL?
     let isCachedOffline: Bool
+    let isBusy: Bool
 
     var body: some View {
         HStack(spacing: 14) {
@@ -151,7 +216,14 @@ private struct TripRowCard: View {
                     }
                 }
 
-                if isCachedOffline {
+                if isBusy {
+                    HStack(spacing: 6) {
+                        ProgressView().scaleEffect(0.75)
+                        Text("Downloading offline…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if isCachedOffline {
                     Label("Offline Ready", systemImage: "arrow.down.circle.fill")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.green)
